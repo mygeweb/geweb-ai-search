@@ -105,11 +105,12 @@ class HTML2MD {
      */
     public function convert(int $postId): ?string {
         $post = get_post($postId);
-        if (!$post) {
+        if (!$post || $post->post_status !== 'publish' || $post->post_password !== '') {
             return null;
         }
 
         // Get post content and apply filters (shortcodes, embeds, etc)
+        // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Use WordPress core content formatting before conversion.
         $content = apply_filters('the_content', $post->post_content);
 
         // Remove scripts and styles
@@ -149,12 +150,9 @@ class HTML2MD {
 
         // Check if post type is enabled
         $postTypes = get_option('geweb_aisearch_post_types', []);
-        if (!in_array($post->post_type, $postTypes)) {
-            return;
-        }
-
-        // Only for published posts
-        if ($post->post_status !== 'publish') {
+        // Clean up indexed posts that are no longer eligible for public search.
+        if (!in_array($post->post_type, $postTypes, true) ||
+            $post->post_status !== 'publish' || $post->post_password !== '') {
             $this->deleteDocumentForPost($postId);
             return;
         }
@@ -166,7 +164,9 @@ class HTML2MD {
         }
 
         try {
-            $this->deleteDocumentForPost($postId);
+            if (!$this->deleteDocumentForPost($postId)) {
+                return;
+            }
 
             // Upload new document
             $gemini = new Gemini();
@@ -201,6 +201,7 @@ class HTML2MD {
         $totalQuery = new \WP_Query([
             'post_type' => $postTypes,
             'post_status' => 'publish',
+            'has_password' => false,
             'posts_per_page' => -1,
             'fields' => 'ids',
             'no_found_rows' => false
@@ -211,6 +212,7 @@ class HTML2MD {
         $posts = get_posts([
             'post_type' => $postTypes,
             'post_status' => 'publish',
+            'has_password' => false,
             'posts_per_page' => $perPage,
             'paged' => $page,
             'fields' => 'ids'
@@ -229,7 +231,10 @@ class HTML2MD {
                 }
 
                 // Delete old document if exists
-                $this->deleteDocumentForPost($postId);
+                if (!$this->deleteDocumentForPost($postId)) {
+                    $errors++;
+                    continue;
+                }
 
                 // Upload new document
                 $gemini = new Gemini();
@@ -279,20 +284,22 @@ class HTML2MD {
      * Delete document from Gemini for given post
      *
      * @param int $postId Post ID
-     * @return void
+     * @return bool Whether the old document is gone
      */
-    public function deleteDocumentForPost(int $postId): void {
+    public function deleteDocumentForPost(int $postId): bool {
         $documentName = get_post_meta($postId, self::META_DOCUMENT_NAME, true);
         if (empty($documentName)) {
-            return;
+            return true;
         }
 
         try {
             $gemini = new Gemini();
             $gemini->deleteDocument($documentName);
-        } catch (\Exception $e) {}
+        } catch (\Exception $e) {
+            return false;
+        }
 
-        // Remove meta even if deletion failed
         delete_post_meta($postId, self::META_DOCUMENT_NAME);
+        return true;
     }
 }

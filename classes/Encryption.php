@@ -44,8 +44,8 @@ class Encryption {
             return '';
         }
 
-        $nonce = mb_substr($decoded, 0, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES, '8bit');
-        $ciphertext = mb_substr($decoded, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES, null, '8bit');
+        $nonce = substr($decoded, 0, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+        $ciphertext = substr($decoded, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
 
         $decrypted = sodium_crypto_secretbox_open($ciphertext, $nonce, self::getHashKey());
         return $decrypted !== false ? $decrypted : '';

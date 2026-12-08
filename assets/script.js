@@ -1,12 +1,5 @@
 jQuery(document).ready(function($) {
-	$.post(geweb_aisearch.ajax_url, {
-			action: 'geweb_get_nonce'
-	}, function(response) {
-			if (response.success) {
-					geweb_aisearch.search_nonce = response.data.nonce;
-			}
-	});
-	
+
 	const GewebModal = {
 	    el: document.getElementById('geweb-search-modal'),
 	    ai: document.getElementById('geweb-ai-modal'),
@@ -22,6 +15,7 @@ jQuery(document).ready(function($) {
 	        $('.ask-ai').on('click', () => {
 	            const query = $('#geweb-search-text').val().trim();
 	            this.openAI(query);
+	            GewebAIChat.sendMessage();
 	        });
 	    },
 
@@ -67,6 +61,8 @@ jQuery(document).ready(function($) {
                     document.body.classList.remove('no-scroll');
                 }
             };
+            $(this.el).on('close', unlockScroll);
+            $(this.ai).on('close', unlockScroll);
 
             $('.close', this.el).on('click', () => {
                 this.el.close();
@@ -127,7 +123,7 @@ jQuery(document).ready(function($) {
         },
 
 		toggleAIButton(enabled) {
-	        this.$aiButton.prop('disabled', !enabled);
+	        this.$aiButton.prop('disabled', !enabled || !geweb_aisearch.search_nonce);
 	    },
 
         search(query) {
@@ -154,12 +150,12 @@ jQuery(document).ready(function($) {
         },
 
         renderResults(items) {
-            let html = '<small>Results:</small><ul>';
+            const $list = $('<ul></ul>');
             items.forEach(item => {
-                html += `<li><a href="${item.url}">${item.title}</a></li>`;
+                if (!item || !GewebAIChat.isSafeUrl(item.url) || typeof item.title !== 'string') return;
+                $list.append($('<li></li>').append($('<a></a>').attr('href', item.url).text(item.title)));
             });
-            html += '</ul>';
-            this.$results.html(html);
+            this.$results.empty().append($('<small>Results:</small>'), $list);
         },
 
         showLoading() {
@@ -183,7 +179,11 @@ jQuery(document).ready(function($) {
 	    $textarea: $('#geweb-ai-query-display'),
 	    $submitBtn: $('#geweb-ask-ai-submit'),
 	    $answerBox: $('.answer-box'),
-	    conversationHistory: [],
+	    // Opaque JSON steps are kept separately from the rendered conversation.
+	    history: '[]',
+	    isSending: false,
+	    request: null,
+	    requestVersion: 0,
 
 	    init() {
 	        if (!this.$textarea.length) return;
@@ -202,53 +202,89 @@ jQuery(document).ready(function($) {
 
 	    toggleSubmitButton() {
 	        const hasText = this.$textarea.val().trim().length > 0;
-	        this.$submitBtn.prop('disabled', !hasText);
+	        this.$submitBtn.prop('disabled', this.isSending || !hasText);
 	    },
 
 	    sendMessage() {
 	        const message = this.$textarea.val().trim();
-	        if (!message) return;
+	        if (!message || this.isSending) return;
 
-	        this.conversationHistory.push({ role: 'user', content: message });
 	        this.appendMessage(message, 'user');
 
+	        this.isSending = true;
+	        const requestVersion = ++this.requestVersion;
 	        this.$textarea.val('');
 	        this.toggleSubmitButton();
-	        this.$submitBtn.prop('disabled', true);
 
-	        const $loader = $('<p class="ai-message loading">Thinking...</p>');
+	        const $loader = $('<p class="ai-message loading"></p>').text(geweb_aisearch.chat_thinking || 'Thinking...');
 	        this.$answerBox.append($loader);
 	        this.scrollToBottom();
 
-	        $.ajax({
+	        this.request = $.ajax({
 	            url: geweb_aisearch.ajax_url,
 	            type: 'POST',
+	            dataType: 'json',
 	            data: {
 	                action: 'geweb_ai_chat',
 	                nonce: geweb_aisearch.search_nonce,
-	                messages: this.conversationHistory
+	                messages: [{ role: 'user', content: message }],
+	                history: this.history
 	            },
-	            success: (response) => this.handleResponse(response, $loader),
-	            error: () => this.handleError($loader)
+	            success: (response) => {
+	                if (requestVersion === this.requestVersion) {
+	                    this.handleResponse(response, $loader, message);
+	                }
+	            },
+	            error: () => {
+	                if (requestVersion === this.requestVersion) {
+	                    this.handleError($loader, message, geweb_aisearch.chat_connection_error || 'Connection error. Please try again.');
+	                }
+	            },
+	            complete: () => {
+	                if (requestVersion === this.requestVersion) {
+	                    this.request = null;
+	                    this.isSending = false;
+	                    this.toggleSubmitButton();
+	                }
+	            }
 	        });
 	    },
 
-		handleResponse(response, $loader) {
-		    $loader.remove();
-		    if (response.success && response.data) {
-		        this.conversationHistory.push({
-		            role: 'model',
-		            content: response.data.answer
-		        });
-		        this.appendMessage(response.data, 'ai');
-		    } else {
-		        this.appendMessage({ answer: 'Error: Unable to get response', sources: [] }, 'ai');
+		handleResponse(response, $loader, message) {
+		    if (!response || response.success !== true) {
+		        const error = response && response.data && typeof response.data.message === 'string'
+		            ? response.data.message : (geweb_aisearch.chat_error || 'Unable to get a response. Please try again.');
+		        this.handleError($loader, message, error);
+		        return;
 		    }
+
+		    const data = response.data;
+		    try {
+		        if (!data || typeof data.answer !== 'string' || !data.answer.trim() || typeof data.history !== 'string') {
+		            throw new Error('Invalid chat response');
+		        }
+		        const steps = JSON.parse(data.history);
+		        if (!Array.isArray(steps) || steps.length < 2 || !steps[steps.length - 1] ||
+		            steps[steps.length - 1].type !== 'model_output') {
+		            throw new Error('Invalid chat history');
+		        }
+		    } catch (error) {
+		        this.handleError($loader, message, geweb_aisearch.chat_invalid_response || 'Invalid response from AI. Reload this page and try again.');
+		        return;
+		    }
+
+		    $loader.remove();
+		    this.appendMessage(data, 'ai');
+		    this.history = data.history;
 		},
 
-		handleError($loader) {
+		handleError($loader, message, error) {
 		    $loader.remove();
-		    this.appendMessage({ answer: 'Connection error. Please try again.', sources: [] }, 'ai');
+		    if (!this.$textarea.val().trim()) {
+		        this.$textarea.val(message);
+		    }
+		    this.$answerBox.append($('<p class="ai-message"></p>').text(error));
+		    this.scrollToBottom();
 		},
 
 		appendMessage(text, type) {
@@ -259,10 +295,15 @@ jQuery(document).ready(function($) {
 		        const $container = $('<div class="ai-message"></div>');
 						$container.html(this.sanitizeAnswer(text.answer));
 
-		        if (text.sources && text.sources.length > 0) {
+		        if (Array.isArray(text.sources) && text.sources.length > 0) {
 		            const $sourcesList = $('<ul></ul>');
 		            text.sources.forEach(source => {
-		                const $link = $(`<a href="${this.escapeHtml(source.url)}" target="_blank" rel="noopener">${this.escapeHtml(source.title)}</a>`);
+		                if (!source || typeof source.title !== 'string' || !this.isSafeUrl(source.url)) return;
+		                const $link = $('<a></a>').attr({
+		                    href: source.url,
+		                    target: '_blank',
+		                    rel: 'noopener noreferrer'
+		                }).text(source.title);
 		                $sourcesList.append($('<li></li>').append($link));
 		            });
 		            $container.append($sourcesList);
@@ -284,6 +325,16 @@ jQuery(document).ready(function($) {
 	        return div.innerHTML;
 	    },
 
+	    isSafeUrl(url) {
+	        if (typeof url !== 'string') return false;
+	        try {
+	            const parsed = new URL(url);
+	            return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+	        } catch (error) {
+	            return false;
+	        }
+	    },
+
 			sanitizeAnswer(html) {
 					// Wrap bare URLs in anchor tags
 					const urlRegex = /(?<!href=["'])(?<!src=["'])(https?:\/\/[^\s<>"']+)/g;
@@ -291,17 +342,18 @@ jQuery(document).ready(function($) {
 
 					// Allow safe tags only
 					const allowed = ['p', 'br', 'b', 'strong', 'i', 'em', 'ul', 'ol', 'li', 'a', 'h1', 'h2', 'h3'];
-					const div = document.createElement('div');
-					div.innerHTML = html;
+					// Template content is inert: images cannot fire handlers while being cleaned.
+					const template = document.createElement('template');
+					template.innerHTML = html;
 
-					div.querySelectorAll('*').forEach(el => {
+					template.content.querySelectorAll('*').forEach(el => {
 							if (!allowed.includes(el.tagName.toLowerCase())) {
 									el.replaceWith(document.createTextNode(el.textContent));
 									return;
 							}
 							Array.from(el.attributes).forEach(attr => {
 									if (el.tagName.toLowerCase() === 'a' && attr.name === 'href') {
-											if (!/^https?:\/\//i.test(attr.value)) {
+											if (!this.isSafeUrl(attr.value)) {
 													el.removeAttribute('href');
 											}
 									} else if (!['target', 'rel'].includes(attr.name)) {
@@ -314,16 +366,29 @@ jQuery(document).ready(function($) {
 							}
 					});
 
-					return div.innerHTML;
+					return template.innerHTML;
 			},
 
 	    reset() {
-	        this.conversationHistory = [];
+	        ++this.requestVersion;
+	        if (this.request) this.request.abort();
+	        this.request = null;
+	        this.isSending = false;
+	        this.history = '[]';
 	        this.$answerBox.html('');
+	        this.$textarea.val('');
+	        this.toggleSubmitButton();
 	    }
 	};
 
 	GewebModal.init();
 	GewebAutocomplete.init();
 	GewebAIChat.init();
+
+    $.post(geweb_aisearch.ajax_url, { action: 'geweb_get_nonce' }, function(response) {
+        if (response.success) {
+            geweb_aisearch.search_nonce = response.data.nonce;
+            GewebAutocomplete.toggleAIButton((GewebAutocomplete.$field.val() || '').trim().length >= 3);
+        }
+    });
 });

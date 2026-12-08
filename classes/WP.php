@@ -82,8 +82,12 @@ class WP {
         }
 
         // Save Model
-        if (isset($_POST['geweb_ai_search_model'])) {
-            update_option('geweb_aisearch_model', sanitize_text_field(wp_unslash($_POST['geweb_ai_search_model'])));
+        if (isset($_POST['geweb_ai_search_model']) && is_string($_POST['geweb_ai_search_model'])) {
+            $model = sanitize_text_field(wp_unslash($_POST['geweb_ai_search_model']));
+            $gemini = new Gemini();
+            if ($model !== '' && in_array($model, $gemini->getModels(), true)) {
+                update_option('geweb_aisearch_model', $model);
+            }
         }
 
         wp_safe_redirect(wp_get_referer());
@@ -124,6 +128,9 @@ class WP {
                         <th><label for="geweb_ai_search_model">Select Model:</label></th>
                         <td>
                             <select name="geweb_ai_search_model" id="geweb_ai_search_model">
+                                <?php if (!in_array($selectedModel, $models, true)): ?>
+                                    <option value="" selected><?php echo esc_html($selectedModel); ?></option>
+                                <?php endif; ?>
                                 <?php foreach ($models as $model): ?>
                                     <option value="<?php echo esc_attr($model); ?>" <?php selected($selectedModel, $model); ?>>
                                         <?php echo esc_html($model); ?>
@@ -156,7 +163,7 @@ class WP {
                                     <input type="checkbox" id="geweb_ai_search_create_store" name="geweb_ai_search_create_store" value="1" />
                                     Create a New Store
                                 </label>
-                                <p class="description">Warning: Recreating the store will delete all indexed documents. You'll need to regenerate the library.</p>
+                                <p class="description">To create a new store, re-enter your API key. The previous store and its documents remain in Google. Generate the library to index content in the new store.</p>
                             </td>
                         </tr>
                         <?php
@@ -194,6 +201,8 @@ class WP {
 
         $wpQuery = new \WP_Query([
             'post_type' => get_option('geweb_aisearch_post_types', ['post']),
+            'post_status' => 'publish',
+            'has_password' => false,
             'posts_per_page' => 10,
             's' => $query
         ]);
@@ -227,34 +236,37 @@ class WP {
             wp_send_json_error(['message' => 'No messages provided']);
         }
 
-        $allowedRoles = ['user', 'model'];
         $messages = [];
         foreach ($rawMessages as $rawMessage) {
-            if (!is_array($rawMessage)) {
-                continue;
+            if (!is_array($rawMessage) || !isset($rawMessage['role'], $rawMessage['content']) ||
+                !is_string($rawMessage['role']) || !is_string($rawMessage['content'])) {
+                wp_send_json_error(['message' => 'Invalid user message.']);
+                return;
             }
-            
-            $role = isset($rawMessage['role']) ? sanitize_text_field($rawMessage['role']) : '';
-            $content = isset($rawMessage['content']) ? sanitize_text_field($rawMessage['content']) : '';
-
-            if (!in_array($role, $allowedRoles, true)) {
-                $role = 'user';
-            }
-            
             $messages[] = [
-                'role' => $role,
-                'content' => $content,
+                'role' => sanitize_text_field($rawMessage['role']),
+                'content' => sanitize_textarea_field($rawMessage['content']),
             ];
+        }
+
+        $history = '[]';
+        if (isset($_POST['history'])) {
+            if (!is_string($_POST['history'])) {
+                wp_send_json_error(['message' => 'Invalid chat history. Reload this page to start a new conversation.']);
+                return;
+            }
+            // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- JSON steps are validated by Gemini; text sanitation would corrupt signatures.
+            $history = wp_unslash($_POST['history']);
         }
 
         try {
             $gemini = new Gemini();
-            $result = $gemini->search($messages);
-
-            wp_send_json_success($result);
+            $result = $gemini->search($messages, $history);
         } catch (\Exception $e) {
             wp_send_json_error(['message' => $e->getMessage()]);
+            return;
         }
+        wp_send_json_success($result);
     }
 
     /**
@@ -290,7 +302,11 @@ class WP {
         );
 
         wp_localize_script('geweb-ai-search', 'geweb_aisearch', [
-            'ajax_url' => admin_url('admin-ajax.php')
+            'ajax_url' => admin_url('admin-ajax.php'),
+            'chat_thinking' => 'Thinking...',
+            'chat_error' => 'Unable to get a response. Please try again.',
+            'chat_connection_error' => 'Connection error. Please try again.',
+            'chat_invalid_response' => 'Invalid response from AI. Reload this page and try again.',
         ]);
     }
 

@@ -18,7 +18,7 @@ jQuery(document).ready(function($) {
 										totalSuccess += data.success;
 										totalErrors += data.errors;
 
-										var percentage = Math.round((data.processed / data.total) * 100);
+											var percentage = data.total > 0 ? Math.round((data.processed / data.total) * 100) : 100;
 										var statusText = 'Processing: ' + data.processed + '/' + data.total + ' (' + percentage + '%)';
 										
 										$('#geweb-generate-status').html('<p>' + statusText + '</p>');
